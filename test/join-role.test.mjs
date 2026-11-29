@@ -81,8 +81,8 @@ test('недоступная или опасная роль остаётся в 
 });
 
 
-function identityPacket(member, identity, type = 'GUILD_MEMBER_UPDATE') {
-  return { t: type, d: { guild_id: ids.guild, joined_at: new Date(member.joinedTimestamp).toISOString(), roles: [],
+function identityPacket(member, identity, type = 'GUILD_MEMBER_UPDATE', roles = []) {
+  return { t: type, d: { guild_id: ids.guild, joined_at: new Date(member.joinedTimestamp).toISOString(), roles,
     user: { id: member.id, bot: false, primary_guild: identity } } };
 }
 
@@ -105,14 +105,18 @@ test('тег сравнивается по ID сервера, одна акти�
   assert.equal(grants.length, 1);
   assert.deepEqual(grants[0].slice(0, 3), [ids.member, ids.role, true]);
   assert.match(grants[0][3], /^auto-tag-role:/);
+  member.roles.cache.set(ids.role, {});
   award.observe(identityPacket(member, homeTag));
   await award.work(server, config);
   assert.equal(grants.length, 1);
 
   member.user.primaryGuild = null;
-  award.observe(identityPacket(member, null));
+  member.roles.cache.set(ids.role, {});
+  award.observe(identityPacket(member, null, 'GUILD_MEMBER_UPDATE', [ids.role]));
   await award.work(server, config);
-  assert.equal(grants.length, 1, 'снятие тега не отзывает роль');
+  assert.equal(grants.length, 2);
+  assert.deepEqual(grants[1].slice(0, 3), [ids.member, ids.role, false]);
+  assert.equal(store.get('SELECT kind FROM expected WHERE reason=?', grants[1][3]).kind, '$remove');
 });
 
 test('перед выдачей проверяется текущий тег, включая вход с уже включённым тегом', async t => {

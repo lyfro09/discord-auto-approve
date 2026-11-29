@@ -79,24 +79,29 @@ class AutomaticRole {
     for (const row of rows) {
       try {
         const member = await server.member(row.member, true);
-        if (!member || (row.joined && member.joinedTimestamp !== row.joined) || member.roles.cache.has(role.id) || !this.matches(member)) {
+        if (!member || (row.joined && member.joinedTimestamp !== row.joined)) {
+          this.finish(row);
+          continue;
+        }
+        const add = this.matches(member);
+        if (add === member.roles.cache.has(role.id)) {
           this.finish(row);
           continue;
         }
         const pending = this.store.get(`SELECT joined,done FROM ${this.table} WHERE guild=? AND member=?`, row.guild, row.member);
         if (pending?.joined !== row.joined || pending.done) continue;
         const protectedMember = this.store.getQuarantine(row.guild, row.member);
-        if (member.pending || protectedMember) {
+        if (add && (member.pending || protectedMember)) {
           this.defer(row, 60_000);
           continue;
         }
         const reason = `${this.marker}:${randomUUID()}`;
         // The anti-crash exempts only this bot, member, role and audit operation.
         this.store.run('INSERT INTO expected VALUES (?,?,?,?,?,?,?)',
-          row.guild, reason, A.MemberRoleUpdate, row.member, '$add', role.id, Date.now());
-        await server.role(row.member, role.id, true, reason);
+          row.guild, reason, A.MemberRoleUpdate, row.member, add ? '$add' : '$remove', role.id, Date.now());
+        await server.role(row.member, role.id, add, reason);
         this.finish(row);
-        this.granted();
+        if (add) this.granted();
       } catch (error) {
         if (row.attempts === 0) console.error(`${this.label}: ${error.message}`);
         this.defer(row, Math.min(300_000, 5_000 * 2 ** Math.min(6, row.attempts)), true);
@@ -141,12 +146,11 @@ export class TagRole extends AutomaticRole {
     }
     if (!['GUILD_MEMBER_ADD', 'GUILD_MEMBER_UPDATE'].includes(t) || !Object.hasOwn(user, 'primary_guild')) return;
     const identity = user.primary_guild;
-    if (identity?.identity_enabled !== true || identity.identity_guild_id !== this.guild || !identity.tag) {
-      // Cancel any outstanding grant; an already assigned role stays on the member.
-      this.store.run('DELETE FROM tag_role_queue WHERE guild=? AND member=?', this.guild, user.id);
-      return;
-    }
-    if (!d.roles?.includes(this.role)) this.queue(user.id, Date.parse(d.joined_at) || 0);
+    if (!Array.isArray(d.roles)) return;
+    const hasTag = identity?.identity_enabled === true && identity.identity_guild_id === this.guild && !!identity.tag;
+    const hasRole = d.roles.includes(this.role);
+    if (hasTag !== hasRole) this.queue(user.id, Date.parse(d.joined_at) || 0, true);
+    else this.store.run('DELETE FROM tag_role_queue WHERE guild=? AND member=?', this.guild, user.id);
   }
 
   async work(server, settings) {

@@ -55,6 +55,11 @@ const migrations = [`
     guild TEXT NOT NULL, role TEXT NOT NULL, cursor TEXT NOT NULL, done INTEGER NOT NULL,
     PRIMARY KEY(guild,role)
   );
+`, `
+  CREATE TABLE voice_room (
+    guild TEXT NOT NULL, owner TEXT NOT NULL, channel TEXT NOT NULL UNIQUE, expires INTEGER,
+    state TEXT NOT NULL, PRIMARY KEY(guild,owner)
+  );
 `];
 
 const encode = JSON.stringify;

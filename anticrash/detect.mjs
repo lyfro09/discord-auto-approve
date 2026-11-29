@@ -65,14 +65,20 @@ function trustedRoles(store, guild, settings, entry, actor) {
 function expectedOperation(store, guild, entry, bot) {
   if (entry.actor !== bot || !entry.reason || !entry.target) return false;
   const expected = store.get(`SELECT * FROM expected
-    WHERE guild=? AND reason=? AND target=? AND (action=? OR action=-1)`,
-  guild, entry.reason, entry.target, entry.action);
+    WHERE guild=? AND reason=? AND (action=? OR action=-1)
+    AND (target=? OR (kind='voice-room-create' AND target=guild))`,
+  guild, entry.reason, entry.action, entry.target);
   if (!expected || Math.abs(entry.at - expected.at) > matchWindow * 2) return false;
   if (expected.kind === 'overwrite') {
     return [A.ChannelOverwriteCreate, A.ChannelOverwriteUpdate, A.ChannelOverwriteDelete].includes(entry.action)
       && expected.subject === entry.options.id;
   }
   if (expected.kind === 'disconnect') return entry.action === A.MemberDisconnect;
+  if (expected.kind === 'voice-room-create') return entry.action === A.ChannelCreate;
+  if (expected.kind === 'voice-room-delete') return entry.action === A.ChannelDelete;
+  if (expected.kind === 'voice-room-access') {
+    return [A.ChannelUpdate, A.ChannelOverwriteCreate, A.ChannelOverwriteUpdate, A.ChannelOverwriteDelete].includes(entry.action);
+  }
   const changes = entry.changes.filter(item => ['$add', '$remove'].includes(item.key));
   return changes.length === 1 && changes[0].key === expected.kind
     && changes[0].new?.length === 1 && changes[0].new[0].id === expected.subject;

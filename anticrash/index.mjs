@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AuditLogEvent as A, Client, Events, GatewayIntentBits as I, Routes } from 'discord.js';
 import { commandData, handleCommand } from './commands.mjs';
 import { JoinRole, TagRole } from './join-role.mjs';
+import { VoiceRooms } from './voice-rooms.mjs';
 import { acceptAudit, closeObservations, observe, revokeGrants } from './detect.mjs';
 import { auditStart, DiscordServer, normalizeAudit, observationFor } from './discord.mjs';
 import { dangerous, isId, isManager } from './policy.mjs';
@@ -14,17 +15,19 @@ import { field, readableText, userRef } from './presentation.mjs';
 const describe = error => String(error.message ?? error).slice(0, 230);
 
 export class AntiCrash {
-  constructor(client, store, { protection = true, guild, role, tagRole, publishLogs = false } = {}) {
+  constructor(client, store, { protection = true, guild, role, tagRole, roomLobby, publishLogs = false } = {}) {
     this.client = client;
     this.store = store;
     this.protection = protection;
     this.publishLogs = publishLogs;
     this.joinRole = new JoinRole(store, guild, role);
     this.tagRole = new TagRole(store, guild, tagRole);
+    this.rooms = new VoiceRooms(client, store, guild, roomLobby);
     this.servers = new Map();
     this.auditQueues = new Map();
     this.polling = new Set();
     this.working = new Set();
+    this.roomWork = new Set();
     this.registered = new Set();
     this.registering = new Set();
     this.backfill = new Map();
@@ -85,7 +88,19 @@ export class AntiCrash {
         }
       });
     }
+    if (this.rooms.enabled) {
+      client.on(Events.VoiceStateUpdate, (before, after) => {
+        void this.rooms.voiceChanged(before, after).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
+      });
+      client.on(Events.ChannelDelete, channel => {
+        if (channel.guild?.id === this.rooms.guild) this.rooms.forget(channel.id);
+      });
+    }
     client.on(Events.InteractionCreate, interaction => {
+      if (this.rooms.enabled && interaction.customId?.startsWith('voice-room:')) {
+        void this.rooms.interaction(interaction).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
+        return;
+      }
       if (!this.protection || !interaction.isChatInputCommand() || interaction.commandName !== 'anticrash' || !interaction.inGuild()) return;
       const guild = client.guilds.cache.get(interaction.guildId);
       if (guild) void handleCommand(this.store, this.server(guild), interaction)
@@ -242,6 +257,11 @@ export class AntiCrash {
       if (!guild.available || !this.client.isReady()) continue;
       const server = this.server(guild);
       const settings = this.store.settings(guild.id);
+      if (this.rooms.enabled && guild.id === this.rooms.guild && !this.roomWork.has(guild.id)) {
+        this.roomWork.add(guild.id);
+        void this.rooms.work(guild).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`))
+          .finally(() => this.roomWork.delete(guild.id));
+      }
       if (this.protection) void this.register(guild);
       if (this.protection && !this.polling.has(guild.id) && settings.mode !== 'off') {
         this.polling.add(guild.id);
