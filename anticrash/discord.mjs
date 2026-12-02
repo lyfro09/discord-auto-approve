@@ -1,4 +1,5 @@
 import { logCard, logMessage } from './presentation.mjs';
+import { canPreviewRelease, quarantineMessage } from './quarantine-notices.mjs';
 import { AuditLogEvent as A, ChannelType as C, PermissionFlagsBits as P, Routes } from 'discord.js';
 import { bit, danger, discordTime, guildSettingsKeys, isId, snowflakeAt } from './policy.mjs';
 
@@ -313,13 +314,27 @@ export class DiscordServer {
   }
 
   async send(settings, row) {
+    const card = logCard(row, this.guild);
+    if (card.quarantineId && card.quarantineChannel !== settings.log) return false;
     const channel = await this.guild.channels.fetch(settings.log);
     if (!channel?.isSendable()) throw new Error('Канал логов недоступен.');
     const me = this.guild.members.me ?? await this.guild.members.fetchMe();
     const embeds = channel.permissionsFor(me)?.has(P.EmbedLinks) ?? false;
-    const card = logCard(row, this.guild);
+    if (card.quarantineId) {
+      const current = this.store.getQuarantine(this.guild.id, card.quarantineMember);
+      if (current?.id !== card.quarantineId) return false;
+      if (!canPreviewRelease(current)) throw new Error('Выполняется проверка карантина.');
+      if (this.store.settings(this.guild.id).log !== channel.id) return false;
+      await channel.send({
+        ...quarantineMessage(card, logMessage(card, null, embeds)),
+        nonce: `qlog-${row.id}`,
+        enforceNonce: true,
+      });
+      return true;
+    }
     const mention = row.urgent ? settings.mention : null;
     await channel.send(logMessage(card, mention, embeds));
+    return true;
   }
 }
 

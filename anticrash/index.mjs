@@ -2,20 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AuditLogEvent as A, Client, Events, GatewayIntentBits as I, Routes } from 'discord.js';
-import { commandData, handleCommand } from './commands.mjs';
+import { commandData, handleCommand, handleReleaseInteraction } from './commands.mjs';
 import { JoinRole, TagRole } from './join-role.mjs';
 import { VoiceRooms } from './voice-rooms.mjs';
+import { VoiceBanner } from './voice-banner.mjs';
 import { acceptAudit, closeObservations, observe, revokeGrants } from './detect.mjs';
 import { auditStart, DiscordServer, normalizeAudit, observationFor } from './discord.mjs';
 import { dangerous, isId, isManager } from './policy.mjs';
 import { applyQuarantine, releaseQuarantine } from './quarantine.mjs';
+import { quarantineNotice, releasePrefix } from './quarantine-notices.mjs';
 import { decoded, Store } from './store.mjs';
 import { field, readableText, userRef } from './presentation.mjs';
 
 const describe = error => String(error.message ?? error).slice(0, 230);
 
 export class AntiCrash {
-  constructor(client, store, { protection = true, guild, role, tagRole, roomLobby, publishLogs = false } = {}) {
+  constructor(client, store, { protection = true, guild, role, tagRole, roomLobby, voiceBanner, publishLogs = false } = {}) {
     this.client = client;
     this.store = store;
     this.protection = protection;
@@ -23,6 +25,7 @@ export class AntiCrash {
     this.joinRole = new JoinRole(store, guild, role);
     this.tagRole = new TagRole(store, guild, tagRole);
     this.rooms = new VoiceRooms(client, store, guild, roomLobby);
+    this.banner = new VoiceBanner(guild, voiceBanner);
     this.servers = new Map();
     this.auditQueues = new Map();
     this.polling = new Set();
@@ -101,10 +104,16 @@ export class AntiCrash {
         void this.rooms.interaction(interaction).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
         return;
       }
-      if (!this.protection || !interaction.isChatInputCommand() || interaction.commandName !== 'anticrash' || !interaction.inGuild()) return;
+      if (!this.protection || !interaction.inGuild()) return;
       const guild = client.guilds.cache.get(interaction.guildId);
-      if (guild) void handleCommand(this.store, this.server(guild), interaction)
-        .catch(error => this.safe(guild.id, 'ответ на команду', error, false));
+      if (!guild) return;
+      if (interaction.customId?.startsWith(`${releasePrefix}:`)) {
+        void handleReleaseInteraction(this.store, this.server(guild), interaction)
+          .catch(error => this.safe(guild.id, 'кнопка снятия карантина', error, false));
+      } else if (interaction.isChatInputCommand() && interaction.commandName === 'anticrash') {
+        void handleCommand(this.store, this.server(guild), interaction)
+          .catch(error => this.safe(guild.id, 'ответ на команду', error, false));
+      }
     });
     this.timer = setInterval(() => {
       try { this.tick(); }
@@ -120,7 +129,7 @@ export class AntiCrash {
 
   online(guild) {
     if (!guild.available) return;
-    if (this.protection) {
+    if (this.protection && this.store.settings(guild.id).mode === 'active') {
       this.store.run(`UPDATE quarantine SET phase='queued',due=0,revision=revision+1
         WHERE guild=? AND phase IN ('active','partial','absent')`, guild.id);
     }
@@ -257,6 +266,7 @@ export class AntiCrash {
       if (!guild.available || !this.client.isReady()) continue;
       const server = this.server(guild);
       const settings = this.store.settings(guild.id);
+      void this.banner.update(guild).catch(error => console.error(`Баннер сервера: ${describe(error)}`));
       if (this.rooms.enabled && guild.id === this.rooms.guild && !this.roomWork.has(guild.id)) {
         this.roomWork.add(guild.id);
         void this.rooms.work(guild).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`))
@@ -354,16 +364,17 @@ export class AntiCrash {
   async deliver(server, settings) {
     const guild = server.guild.id;
     if (!this.publishLogs) {
-      this.store.run("UPDATE log SET status='local',error=NULL WHERE guild=? AND status='queued'", guild);
-      return;
+      this.store.run(`UPDATE log SET status='local',error=NULL WHERE guild=? AND status='queued'
+        AND json_extract(presentation,'$.quarantineId') IS NULL`, guild);
     }
     if (!settings.log) return;
+    quarantineNotice(this.store, guild, settings.log);
     const pending = this.store.all(`SELECT * FROM log WHERE guild=? AND status='queued' AND due<=?
-      ORDER BY urgent DESC,id LIMIT 8`, guild, Date.now());
+      ORDER BY (json_extract(presentation,'$.quarantineId') IS NOT NULL) DESC,urgent DESC,id LIMIT 8`, guild, Date.now());
     for (const row of pending) {
       try {
-        await server.send(settings, row);
-        this.store.run(`UPDATE log SET status='sent',error=NULL WHERE id=?`, row.id);
+        const sent = await server.send(settings, row);
+        this.store.run("UPDATE log SET status=?,error=NULL WHERE id=?", sent === false ? 'local' : 'sent', row.id);
       } catch (error) {
         const delay = Math.min(300_000, (2 ** Math.min(9, row.attempts)) * 5000);
         this.store.run(`UPDATE log SET attempts=attempts+1,due=?,error=? WHERE id=?`,
@@ -385,7 +396,6 @@ export async function startAntiCrash(token, signal, options) {
   console.log(`Антикраш: SQLite открыта (${path === ':memory:' ? path : resolve(path)}).`);
   const client = new Client({ intents: [I.Guilds, I.GuildModeration, I.GuildMembers, I.GuildVoiceStates, I.GuildWebhooks] });
   const guard = new AntiCrash(client, store, options);
-  if (guard.protection && !guard.publishLogs) console.log('Антикраш: уведомления в Discord выключены.');
   if (signal?.aborted) return;
   signal?.addEventListener('abort', () => guard.stop(), { once: true });
   guard.start();

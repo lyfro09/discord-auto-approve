@@ -1,8 +1,12 @@
-import { AttachmentBuilder, ChannelType as C, MessageFlags, SlashCommandBuilder } from 'discord.js';
+import {
+  ActionRowBuilder, AttachmentBuilder, ButtonStyle, ChannelType as C, LabelBuilder, MessageFlags,
+  ModalBuilder, SlashCommandBuilder, TextInputBuilder, TextInputStyle,
+} from 'discord.js';
 import { randomUUID } from 'node:crypto';
 import { activeTrust, defaultSettings, eventTypes, isManager } from './policy.mjs';
 import { setGrant } from './detect.mjs';
 import { previewRelease } from './quarantine.mjs';
+import { canPreviewRelease, releaseButton, releasePrefix } from './quarantine-notices.mjs';
 import { decoded } from './store.mjs';
 import {
   cardText, channelRef, embedFor, eventName, field, literal, logCard, modeName, reactionName,
@@ -114,12 +118,60 @@ async function respond(interaction, guild, title, value, tone = 'info') {
   const payload = {
     embeds: [embedFor({ ...card, description })],
     allowedMentions: { parse: [] },
+    components: card.components ?? [],
   };
   if (description.length > 3900) {
     // Discord mentions in an attachment are just raw tokens. Keep the full technical text for reference.
     payload.files = [new AttachmentBuilder(Buffer.from(cardText(card), 'utf8'), { name: 'anticrash.txt' })];
   }
   await interaction.editReply(payload);
+}
+
+async function prepareRelease(store, server, row, actor, reason, guard) {
+  if (!canPreviewRelease(row)) throw new Error('Нет готового к снятию карантина.');
+  const entries = await previewRelease(server, row);
+  guard();
+  const latest = store.getQuarantine(row.guild, row.member);
+  if (latest?.id !== row.id || latest.revision !== row.revision) {
+    throw new Error('Карантин изменился. Запроси просмотр повторно.');
+  }
+  const code = randomUUID();
+  store.run('INSERT INTO confirmation VALUES (?,?,?,?,?)', code, row.guild, actor, Date.now() + 300_000,
+    JSON.stringify({ id: row.id, target: row.member, revision: row.revision, entries, reason }));
+  return { code, entries };
+}
+
+function releaseSummary(row, reason, entries, dangerousHint) {
+  return [
+    `Карантин **№${row.id}** · ${userRef(row.member)}\n${literal(reason)}`,
+    ...entries.map(entry => `${entry.label} · ${entry.skip ? 'пропуск: ' + entry.skip
+      : entry.change + (entry.dangerous ? ' ' + dangerousHint : '')}`),
+  ];
+}
+
+function confirmRelease(store, guild, actor, code, dangerous) {
+  return store.transaction(() => {
+    const confirmation = decoded(store.get('SELECT * FROM confirmation WHERE id=? AND guild=? AND actor=? AND expires>?',
+      code, guild, actor, Date.now()));
+    if (!confirmation) throw new Error('Подтверждение недействительно или истекло. Запроси новый просмотр.');
+    const { data } = confirmation;
+    const row = store.getQuarantine(guild, data.target);
+    if (!canPreviewRelease(row) || row.id !== data.id || row.revision !== data.revision) {
+      throw new Error('Карантин изменился. Запроси новый просмотр.');
+    }
+    const skipped = data.entries.filter(entry => entry.skip || (entry.dangerous && !dangerous));
+    row.data.releasePlan = { keys: data.entries.filter(entry => !skipped.includes(entry)).map(entry => entry.key),
+      operator: actor, reason: data.reason, skipped: skipped.map(entry => `${entry.label}: ${entry.skip ?? 'опасная роль без отдельного подтверждения'}`) };
+    store.run('DELETE FROM confirmation WHERE id=?', code);
+    store.saveQuarantine(row, 'releasing');
+    store.log(guild, { title: 'Снятие карантина подтверждено', tone: 'quarantine',
+      description: literal(data.reason),
+      fields: [field('Оператор', userRef(actor)), field('Участник', userRef(row.member)),
+        field('Опасные роли', dangerous ? 'Возврат подтверждён' : 'Пропущены')],
+      footer: `Карантин №${row.id}`,
+    });
+    return `Снятие карантина №${row.id} добавлено в очередь. Пропущено изменений: ${skipped.length}.`;
+  });
 }
 
 function recordChange(store, guild, settings, actor, title, fields, description) {
@@ -155,13 +207,13 @@ async function managerAction(store, server, interaction, name, settings) {
       const current = await server.check(settings);
       const pending = store.get(`SELECT COUNT(*) AS count FROM quarantine
         WHERE guild=? AND phase!='released'`, guild).count;
-      const logChannel = server.publishLogs ? server.guild.channels?.cache.get(settings.log) : null;
+      const logChannel = server.guild.channels?.cache.get(settings.log);
       const embeds = logChannel && server.guild.members.me && logChannel.permissionsFor(server.guild.members.me)?.has('EmbedLinks');
       return {
         title: 'Состояние защиты', tone: current.length ? 'alert' : 'success',
         description: [...current, ...(logChannel && !embeds ? ['Для эмбедов в канале журнала нужно право **Встраивать ссылки**.'] : [])].join('\n')
           || 'Проверки активной защиты пройдены.',
-        fields: [...settingFields(settings), field('Автоуведомления', server.publishLogs ? 'Включены' : 'Выключены'),
+        fields: [...settingFields(settings), field('Автоуведомления', server.publishLogs ? 'Все' : 'Карточки карантина'),
           field('Открытые карантины', String(pending)),
           field('Администраторы', settings.managers.map(userRef).join(', ') || 'Только владелец', false)],
       };
@@ -347,44 +399,15 @@ async function managerAction(store, server, interaction, name, settings) {
     case 'release': {
       const target = options.getUser('user', true).id;
       const row = store.getQuarantine(guild, target);
-      if (!row || ['queued', 'applying', 'releasing'].includes(row.phase)) throw new Error('Нет готового к снятию карантина.');
-      const entries = await previewRelease(server, row);
-      guard();
-      if (store.getQuarantine(guild, target)?.revision !== row.revision) throw new Error('Карантин изменился. Запроси просмотр повторно.');
-      const code = randomUUID();
-      store.run('INSERT INTO confirmation VALUES (?,?,?,?,?)', code, guild, actor, Date.now() + 300_000,
-        JSON.stringify({ id: row.id, target, revision: row.revision, entries, reason: input('reason') }));
+      const reason = input('reason');
+      const { code, entries } = await prepareRelease(store, server, row, actor, reason, guard);
       return [
-        `Карантин **№${row.id}** · ${userRef(target)}\n${literal(input('reason'))}`,
-        ...entries.map(entry => `${entry.label} · ${entry.skip ? 'пропуск: ' + entry.skip
-          : entry.dangerous ? entry.change + ' (только при dangerous:True)' : entry.change}`),
+        ...releaseSummary(row, reason, entries, '(только при dangerous:True)'),
         `Подтверждение в течение 5 минут. /anticrash release-confirm code:${code}`,
       ].join('\n');
     }
-    case 'release-confirm': {
-      const code = input('code');
-      const confirmation = decoded(store.get('SELECT * FROM confirmation WHERE id=? AND guild=? AND actor=? AND expires>?',
-        code, guild, actor, Date.now()));
-      if (!confirmation) throw new Error('Код недействителен или истёк. Запроси новый просмотр.');
-      const { data } = confirmation;
-      const row = store.getQuarantine(guild, data.target);
-      if (!row || row.id !== data.id || row.revision !== data.revision) throw new Error('Карантин изменился. Запроси новый просмотр.');
-      const dangerous = options.getBoolean('dangerous') === true;
-      const skipped = data.entries.filter(entry => entry.skip || (entry.dangerous && !dangerous));
-      row.data.releasePlan = { keys: data.entries.filter(entry => !skipped.includes(entry)).map(entry => entry.key),
-        operator: actor, reason: data.reason, skipped: skipped.map(entry => `${entry.label}: ${entry.skip ?? 'опасная роль без отдельного подтверждения'}`) };
-      store.transaction(() => {
-        store.run('DELETE FROM confirmation WHERE id=?', code);
-        store.saveQuarantine(row, 'releasing');
-        store.log(guild, { title: 'Снятие карантина подтверждено', tone: 'quarantine',
-          description: literal(data.reason),
-          fields: [field('Оператор', userRef(actor)), field('Участник', userRef(row.member)),
-            field('Опасные роли', dangerous ? 'Возврат подтверждён' : 'Пропущены')],
-          footer: `Карантин №${row.id}`,
-        });
-      });
-      return `Снятие карантина #${row.id} добавлено в очередь. Пропущено изменений: ${skipped.length}.`;
-    }
+    case 'release-confirm':
+      return confirmRelease(store, guild, actor, input('code'), options.getBoolean('dangerous') === true);
     case 'incidents':
       return store.all('SELECT id,kind,actor,target,last FROM incident WHERE guild=? ORDER BY id DESC LIMIT 15 OFFSET ?',
         guild, rowPage(options, 15)).map(row => `**№${row.id} · ${eventName[row.kind] ?? row.kind}**\n${userRef(row.actor)} → ${targetRef(row.kind, row.target, guild)} · ${timestamp(row.last)}`)
@@ -430,5 +453,61 @@ export async function handleCommand(store, server, interaction) {
     await respond(interaction, server.guild, commandTitles[name], await managerAction(store, server, interaction, name, settings));
   } catch (error) {
     await respond(interaction, server.guild, 'Действие не выполнено', error.message.slice(0, 450), 'error');
+  }
+}
+
+export async function handleReleaseInteraction(store, server, interaction) {
+  const [prefix, action, id] = interaction.customId.split(':');
+  if (prefix !== releasePrefix) return;
+  const start = action === 'start' && interaction.isButton();
+  const preview = action === 'preview' && interaction.isModalSubmit();
+  const confirm = ['confirm', 'restore'].includes(action) && interaction.isButton();
+  if (!start && !preview && !confirm) return;
+
+  const { guildId: guild, channelId, user } = interaction;
+  const guard = () => {
+    const settings = store.settings(guild);
+    if (channelId !== settings.log) throw new Error('Открой карточку в действующем канале журнала.');
+    if (!isManager(settings, server.guild.ownerId, user.id)) throw new Error(managerMessage);
+  };
+  const title = 'Снятие карантина';
+  try {
+    if (!start) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    guard();
+    if (confirm) {
+      await respond(interaction, server.guild, title, confirmRelease(store, guild, user.id, id, action === 'restore'), 'success');
+      return;
+    }
+    const caseId = Number(id);
+    if (!Number.isSafeInteger(caseId) || caseId < 1) throw new Error('Карточка карантина недействительна.');
+    const row = decoded(store.get('SELECT * FROM quarantine WHERE id=? AND guild=?', caseId, guild));
+    if (!canPreviewRelease(row)) throw new Error('Этот карантин сейчас недоступен для снятия.');
+    if (start) {
+      await interaction.showModal(new ModalBuilder().setCustomId(`${releasePrefix}:preview:${caseId}`)
+        .setTitle(title).addLabelComponents(new LabelBuilder().setLabel('Причина снятия')
+          .setTextInputComponent(new TextInputBuilder().setCustomId('reason').setStyle(TextInputStyle.Paragraph)
+            .setRequired(true).setMaxLength(300))));
+      return;
+    }
+    const reason = interaction.fields.getTextInputValue('reason').trim();
+    if (!reason) throw new Error('Укажи причину снятия.');
+    const { code, entries } = await prepareRelease(store, server, row, user.id, reason, guard);
+    const buttons = new ActionRowBuilder().addComponents(
+      releaseButton('confirm', code, 'Подтвердить снятие', ButtonStyle.Success),
+    );
+    if (entries.some(entry => entry.dangerous && !entry.skip)) {
+      buttons.addComponents(releaseButton('restore', code, 'Снять и вернуть опасные роли', ButtonStyle.Danger));
+    }
+    // Keep the five-minute deadline visible even if the detailed preview is attached.
+    const description = ['Подтверждение доступно 5 минут.',
+      ...releaseSummary(row, reason, entries, '(возврат только отдельной кнопкой)')].join('\n');
+    await respond(interaction, server.guild, title, { title, description, tone: 'quarantine', components: [buttons] });
+  } catch (error) {
+    const message = error.message.slice(0, 450);
+    if (!interaction.deferred && !interaction.replied) {
+      await interaction.reply({ flags: MessageFlags.Ephemeral, content: message, allowedMentions: { parse: [] } });
+    } else {
+      await respond(interaction, server.guild, 'Действие не выполнено', message, 'error');
+    }
   }
 }

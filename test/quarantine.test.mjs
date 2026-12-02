@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PermissionFlagsBits as P, PermissionsBitField } from 'discord.js';
 import { applyQuarantine, previewRelease, releaseQuarantine } from '../anticrash/quarantine.mjs';
+import { handleReleaseInteraction } from '../anticrash/commands.mjs';
 import { Store } from '../anticrash/store.mjs';
 
 const guild = '101';
@@ -17,6 +18,18 @@ const main = '130';
 const support = '131';
 const voice = '132';
 const permission = value => String(value);
+
+function releaseInteraction(action, value, user = owner, channelId = main) {
+  return {
+    customId: `quarantine-release:${action}:${value}`, guildId: guild, channelId, user: { id: user },
+    isButton: () => action !== 'preview', isModalSubmit: () => action === 'preview',
+    fields: { getTextInputValue: () => 'Разобрались' },
+    deferReply() { this.deferred = true; },
+    editReply(payload) { this.answer = payload; },
+    reply(payload) { this.answer = payload; },
+    showModal(modal) { this.modal = modal.toJSON(); },
+  };
+}
 
 class Fixture {
   constructor() {
@@ -175,4 +188,42 @@ test('снятие перепроверяет ручные изменения п
   assert.deepEqual(adapter.overwrites.get(main), external);
   assert.equal(adapter.member.roles.has(admin), false);
   assert.equal(adapter.member.roles.has(marker), false);
+});
+
+test('кнопка из логов проверяет канал и оператора и подтверждает снятие без опасных ролей', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const settings = { ...enqueue(store), log: main, managers: [ordinary] };
+  store.saveSettings(guild, settings);
+  const adapter = new Fixture();
+  await applyQuarantine(store, adapter, store.getQuarantine(guild, actor), settings);
+  const { id } = store.getQuarantine(guild, actor);
+
+  const denied = releaseInteraction('start', id, actor);
+  await handleReleaseInteraction(store, adapter, denied);
+  assert.match(denied.answer.content, /Доступ есть у владельца/);
+  const wrongChannel = releaseInteraction('start', id, owner, support);
+  await handleReleaseInteraction(store, adapter, wrongChannel);
+  assert.match(wrongChannel.answer.content, /в действующем канале журнала/);
+  const start = releaseInteraction('start', id);
+  await handleReleaseInteraction(store, adapter, start);
+  assert.equal(start.modal.custom_id, `quarantine-release:preview:${id}`);
+
+  const preview = releaseInteraction('preview', id);
+  await handleReleaseInteraction(store, adapter, preview);
+  assert.equal(store.getQuarantine(guild, actor).phase, 'active');
+  const buttons = preview.answer.components[0].toJSON().components;
+  assert.equal(buttons.length, 2);
+  const code = buttons[0].custom_id.split(':').at(-1);
+  const otherManager = releaseInteraction('confirm', code, ordinary);
+  await handleReleaseInteraction(store, adapter, otherManager);
+  assert.match(otherManager.answer.embeds[0].description, /недействительно/);
+
+  const confirm = releaseInteraction('confirm', code);
+  await handleReleaseInteraction(store, adapter, confirm);
+  const row = store.getQuarantine(guild, actor);
+  assert.equal(row.phase, 'releasing');
+  assert.equal(row.data.releasePlan.reason, 'Разобрались');
+  assert.ok(!row.data.releasePlan.keys.includes(`role:${admin}`));
+  assert.equal(store.get('SELECT COUNT(*) AS count FROM confirmation').count, 0);
 });

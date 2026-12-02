@@ -120,10 +120,11 @@ async function main() {
   const configuredLobby = process.env.DISCORD_ROOM_LOBBY_ID?.trim();
   const roomLobby = isId(configuredLobby) ? configuredLobby : undefined;
   if (configuredLobby && !roomLobby) console.error('Голосовые комнаты: укажи числовой DISCORD_ROOM_LOBBY_ID.');
-  if (protection || role || tagRole || roomLobby) {
+  const voiceBanner = process.env.DISCORD_VOICE_BANNER_ENABLED !== 'false';
+  if (protection || role || tagRole || roomLobby || voiceBanner) {
     void import('./anticrash/index.mjs')
       .then(module => module.startAntiCrash(token, stopAntiCrash.signal, {
-        protection, guild, role, tagRole, roomLobby, publishLogs: process.env.DISCORD_LOG_MESSAGES === 'true',
+        protection, guild, role, tagRole, roomLobby, voiceBanner, publishLogs: process.env.DISCORD_LOG_MESSAGES === 'true',
       }))
       .catch(error => console.error(`Антикраш не запустился: ${error.message}`));
   }

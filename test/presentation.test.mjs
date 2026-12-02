@@ -80,7 +80,7 @@ test('миграция сохраняет старые записи и отпр�
   assert.equal(sent[0].embeds[0].title, 'Режим защиты изменён');
 });
 
-test('в тихом режиме журнал сохраняется, а ни старые, ни новые уведомления не уходят в Discord', async t => {
+test('в тихом режиме старые и новые общие уведомления остаются в журнале', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const server = { guild: { id: guildId }, send: async () => assert.fail('Discord notification sent') };
@@ -91,4 +91,29 @@ test('в тихом режиме журнал сохраняется, а ни с
   await guard.deliver(server, { log, mention: alertRole });
   assert.deepEqual(store.all('SELECT status FROM log ORDER BY id').map(row => row.status), ['local', 'local']);
   assert.equal(store.get('SELECT COUNT(*) n FROM log').n, 2);
+});
+
+test('в тихом режиме приходит одна карточка открытого карантина в настроенный канал', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const settings = { ...store.settings(guildId), log };
+  store.saveSettings(guildId, settings);
+  const caseId = store.queueQuarantine(guildId, actor, 1, 'Удаление каналов · 3 за 15 с');
+  store.saveQuarantine(store.getQuarantine(guildId, actor), 'active');
+  store.log(guildId, 'Техническое уведомление', true);
+  const sent = [];
+  const channel = { id: log, isSendable: () => true, permissionsFor: () => ({ has: () => true }),
+    send: async payload => sent.push(payload) };
+  const server = new DiscordServer({ id: guildId, client: { user: { id: '108' } }, members: { me: {} },
+    channels: { fetch: async id => { assert.equal(id, log); return channel; } } }, store);
+  const guard = new AntiCrash({}, store);
+
+  await guard.deliver(server, settings);
+  await guard.deliver(server, settings);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].content, `<@${actor}>`);
+  assert.deepEqual(sent[0].allowedMentions, { parse: [], users: [actor] });
+  assert.equal(sent[0].embeds[0].fields[0].value, 'Удаление каналов · 3 за 15 с');
+  assert.equal(sent[0].components[0].toJSON().components[0].custom_id, `quarantine-release:start:${caseId}`);
+  assert.deepEqual(store.all('SELECT status FROM log ORDER BY id').map(row => row.status), ['local', 'sent']);
 });

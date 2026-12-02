@@ -4,4 +4,5 @@
 !bot.mjs
 !anticrash/
 !anticrash/*.mjs
+!anticrash/voice-banner.jpeg
 !docker-entrypoint.sh
