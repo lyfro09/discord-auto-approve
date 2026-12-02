@@ -10,6 +10,15 @@ export const isId = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.t
 export const discordTime = id => Number((BigInt(id) >> 22n) + 1420070400000n);
 export const snowflakeAt = time => (BigInt(Math.max(time - 1420070400000, 0)) << 22n).toString();
 
+export const quarantineWhitelist = new Map([
+  ['1575296477960474684', '1577769846324592931'],
+]);
+
+export function isQuarantineExempt(guild, roles) {
+  const role = quarantineWhitelist.get(guild);
+  return role !== undefined && roles?.has(role) === true;
+}
+
 const limits = {
   'channel-create': 5, 'channel-update': 5, 'channel-delete': 3,
   'category-create': 3, 'category-update': 3, 'category-delete': 2,

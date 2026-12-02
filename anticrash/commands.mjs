@@ -3,7 +3,7 @@ import {
   ModalBuilder, SlashCommandBuilder, TextInputBuilder, TextInputStyle,
 } from 'discord.js';
 import { randomUUID } from 'node:crypto';
-import { activeTrust, defaultSettings, eventTypes, isManager } from './policy.mjs';
+import { activeTrust, defaultSettings, eventTypes, isManager, isQuarantineExempt, quarantineWhitelist } from './policy.mjs';
 import { setGrant } from './detect.mjs';
 import { previewRelease } from './quarantine.mjs';
 import { canPreviewRelease, releaseButton, releasePrefix } from './quarantine-notices.mjs';
@@ -291,11 +291,14 @@ async function managerAction(store, server, interaction, name, settings) {
       return permitted ? 'Доступ выдан.' : 'Доступ отозван.';
     }
     case 'trust-list': {
-      return Object.entries(settings.trust).map(([id, entry]) =>
+      const exemptRole = quarantineWhitelist.get(guild);
+      const records = Object.entries(settings.trust).map(([id, entry]) =>
         `${trustRef(...id.split(':'))} · ${trustMode[entry.mode]}${entry.limit ? ' · ' + entry.limit : ''} · ${entry.actions.map(type => eventName[type]).join(', ') || 'Все события'} · ${entry.expires ? timestamp(entry.expires) : 'Бессрочно'}\n${literal(entry.comment)}`
         + (id.startsWith('role:') ? ' · число подтверждений: ' + store.get(`SELECT COUNT(*) AS count FROM grants
           WHERE guild=? AND role=? AND epoch=? AND valid=1`, guild, id.slice(5), settings.trustEpoch[id.slice(5)] ?? 0).count : '')
-      ).join('\n') || 'Доверенных записей нет.';
+      );
+      if (exemptRole) records.unshift(`${roleRef(exemptRole)} · Иммунитет к карантину`);
+      return records.join('\n') || 'Доверенных записей нет.';
     }
     case 'trust-set':
     case 'trust-remove': {
@@ -360,7 +363,9 @@ async function managerAction(store, server, interaction, name, settings) {
       if (settings.mode !== 'active') throw new Error('Для ручного карантина нужен активный режим.');
       const target = options.getUser('user', true).id;
       if (target === server.guild.ownerId || target === server.bot) throw new Error('Владелец сервера и сам бот исключены.');
-      if (!await server.member(target, true)) throw new Error('Участник должен находиться на сервере.');
+      const member = await server.member(target, true);
+      if (!member) throw new Error('Участник должен находиться на сервере.');
+      if (isQuarantineExempt(guild, member.roles.cache)) throw new Error('У участника есть роль с иммунитетом к карантину.');
       guard();
       return store.transaction(() => {
         const at = Date.now();

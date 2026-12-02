@@ -1,7 +1,7 @@
 import { logCard, logMessage } from './presentation.mjs';
 import { canPreviewRelease, quarantineMessage } from './quarantine-notices.mjs';
 import { AuditLogEvent as A, ChannelType as C, PermissionFlagsBits as P, Routes } from 'discord.js';
-import { bit, danger, discordTime, guildSettingsKeys, isId, snowflakeAt } from './policy.mjs';
+import { bit, danger, discordTime, guildSettingsKeys, isId, quarantineWhitelist, snowflakeAt } from './policy.mjs';
 
 const overwriteActions = [A.ChannelOverwriteCreate, A.ChannelOverwriteUpdate, A.ChannelOverwriteDelete];
 const channelTypes = new Set([C.GuildText, C.GuildVoice, C.GuildCategory, C.GuildAnnouncement,
@@ -165,9 +165,10 @@ export class DiscordServer {
   async identity(entry, settings) {
     const { guild } = this;
     const hasRoleTrust = Object.keys(settings.trust).some(key => key.startsWith('role:'));
+    const checkActorRoles = hasRoleTrust || quarantineWhitelist.has(guild.id);
     const toFact = member => member && { joined: member.joinedTimestamp, roles: new Set(member.roles.cache.keys()) };
     const [actor, target] = await Promise.all([
-      hasRoleTrust && entry.actor ? this.member(entry.actor).catch(() => 'unknown') : null,
+      checkActorRoles && entry.actor ? this.member(entry.actor).catch(() => 'unknown') : null,
       hasRoleTrust && entry.action === A.MemberRoleUpdate ? this.member(entry.target).catch(() => null) : null,
     ]);
     return {

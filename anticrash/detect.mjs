@@ -1,6 +1,6 @@
 import { eventName, field, reactionName, roleRef, targetRef, userRef } from './presentation.mjs';
 import { AuditLogEvent as A } from 'discord.js';
-import { activeTrust, canAuthorizeGrant, classify, isId, trustFor } from './policy.mjs';
+import { activeTrust, canAuthorizeGrant, classify, isId, isQuarantineExempt, trustFor } from './policy.mjs';
 
 export const matchWindow = 20_000;
 const checkAfter = 24_000;
@@ -92,7 +92,8 @@ function threshold(store, guild, settings, signal, entry, identity, decision, sc
   let reaction = rule.reaction;
   if (scope === 'global' && reaction === 'quarantine') reaction = 'alert';
   if (scope === 'unknown') reaction = 'alert';
-  if (reaction === 'quarantine' && (entry.actor === identity.owner || entry.actor === identity.bot || authorizedTrustChange)) {
+  const whitelisted = reaction === 'quarantine' && isQuarantineExempt(guild, identity.actor?.roles);
+  if (reaction === 'quarantine' && (entry.actor === identity.owner || entry.actor === identity.bot || authorizedTrustChange || whitelisted)) {
     reaction = 'alert';
   }
   if (reaction === 'quarantine' && (decision.stale || decision.problem)) reaction = 'alert';
@@ -111,6 +112,7 @@ function threshold(store, guild, settings, signal, entry, identity, decision, sc
   if (first) {
     const notes = [
       scope === 'global' ? 'Сработал общий порог по серверу.' : '',
+      whitelisted ? 'У исполнителя есть роль с иммунитетом к карантину.' : '',
       decision.stale ? 'Запись получена после окна автоматической реакции.' : '',
       decision.problem,
     ].filter(Boolean);

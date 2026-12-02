@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PermissionFlagsBits as P, PermissionsBitField } from 'discord.js';
 import { applyQuarantine, previewRelease, releaseQuarantine } from '../anticrash/quarantine.mjs';
-import { handleReleaseInteraction } from '../anticrash/commands.mjs';
+import { handleCommand, handleReleaseInteraction } from '../anticrash/commands.mjs';
 import { Store } from '../anticrash/store.mjs';
 
 const guild = '101';
@@ -226,4 +226,33 @@ test('кнопка из логов проверяет канал и операт
   assert.equal(row.data.releasePlan.reason, 'Разобрались');
   assert.ok(!row.data.releasePlan.keys.includes(`role:${admin}`));
   assert.equal(store.get('SELECT COUNT(*) AS count FROM confirmation').count, 0);
+});
+
+test('иммунитет проверяется при ручном карантине и перед применением старой заявки', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const protectedGuild = '1575296477960474684';
+  const whitelistRole = '1577769846324592931';
+  const settings = { ...store.settings(protectedGuild), mode: 'active', quarantine: marker, support };
+  store.saveSettings(protectedGuild, settings);
+  const adapter = new Fixture();
+  adapter.guild.id = protectedGuild;
+  adapter.member.roles.add(whitelistRole);
+  adapter.roles.set(whitelistRole, adapter.makeRole(0n, true));
+  const interaction = {
+    guildId: protectedGuild, user: { id: owner },
+    options: { getSubcommand: () => 'quarantine', getUser: () => ({ id: actor }), getString: () => 'test' },
+    deferReply() {},
+    editReply(payload) { this.answer = payload; },
+  };
+  const commandServer = { guild: adapter.guild, member: async () => ({ roles: { cache: new Map([[whitelistRole, {}]]) } }) };
+  await handleCommand(store, commandServer, interaction);
+  assert.match(interaction.answer.embeds[0].description, /иммунитетом к карантину/);
+  assert.equal(store.getQuarantine(protectedGuild, actor), undefined);
+
+  store.queueQuarantine(protectedGuild, actor, 1, 'Старая заявка');
+  await applyQuarantine(store, adapter, store.getQuarantine(protectedGuild, actor), settings);
+  assert.equal(store.getQuarantine(protectedGuild, actor), undefined);
+  assert.deepEqual(adapter.operations, []);
+  assert.equal(adapter.member.voice, voice);
 });

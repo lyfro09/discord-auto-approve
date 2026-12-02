@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AuditLogEvent as A, PermissionFlagsBits as P } from 'discord.js';
-import { bit, danger, dangerous, isManager, permissionNames } from './policy.mjs';
+import { bit, danger, dangerous, isManager, isQuarantineExempt, permissionNames } from './policy.mjs';
 import { channelRef, field, literal, readableText, roleRef, userRef } from './presentation.mjs';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -127,8 +127,21 @@ function verification(state, row) {
   return errors;
 }
 
+function stopForWhitelist(store, row, member) {
+  if (!isQuarantineExempt(row.guild, member?.roles)) return false;
+  const mayHaveChanges = Object.values(row.data.steps ?? {}).some(step =>
+    ['applied', 'uncertain'].includes(step.state) || (step.state === 'planned' && step.marker));
+  if (mayHaveChanges) {
+    const reason = 'У участника есть роль с иммунитетом к карантину. Оставшиеся ограничения можно снять через подтверждение.';
+    row.data.blocked = [...new Set([...(row.data.blocked ?? []), reason])];
+  }
+  store.saveQuarantine(row, mayHaveChanges ? 'partial' : 'released');
+  return true;
+}
+
 export async function applyQuarantine(store, adapter, row, settings) {
   const state = await adapter.state(row.member);
+  if (stopForWhitelist(store, row, state.member)) return;
   const errors = [];
   if (!state.member) {
     if (row.phase !== 'absent') store.log(row.guild, {
@@ -198,6 +211,7 @@ export async function applyQuarantine(store, adapter, row, settings) {
     } else {
       // Additional checks use the current member overwrites and role definitions.
       const current = await adapter.inspect(row.member, step);
+      if (stopForWhitelist(store, row, current.member)) return;
       if (!current.member) {
         store.saveQuarantine(row, 'absent');
         return;
@@ -210,7 +224,9 @@ export async function applyQuarantine(store, adapter, row, settings) {
   if (store.settings(row.guild).mode !== 'active') {
     throw Object.assign(new Error('активный режим выключен'), { code: 'ANTICRASH_PAUSED' });
   }
-  const voice = (await adapter.currentMember(row.member))?.voice;
+  const member = await adapter.currentMember(row.member);
+  if (stopForWhitelist(store, row, member)) return;
+  const voice = member?.voice;
   if (voice && voice !== row.data.support) {
     try {
       await adapter.disconnect(row.member, voice, `anticrash:${row.id}:disconnect`);
@@ -220,6 +236,7 @@ export async function applyQuarantine(store, adapter, row, settings) {
     }
   }
   const final = await adapter.state(row.member);
+  if (stopForWhitelist(store, row, final.member)) return;
   if (!final.member) {
     store.saveQuarantine(row, 'absent');
     return;

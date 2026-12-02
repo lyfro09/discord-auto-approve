@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AuditLogEvent as A, PermissionFlagsBits as P } from 'discord.js';
 import { commandData, handleCommand } from '../anticrash/commands.mjs';
 import { acceptAudit, closeObservations, observe, setGrant } from '../anticrash/detect.mjs';
+import { DiscordServer } from '../anticrash/discord.mjs';
 import { classify, defaultSettings, trustFor } from '../anticrash/policy.mjs';
 import { Store } from '../anticrash/store.mjs';
 
@@ -60,6 +61,31 @@ test('наблюдение и активный режим используют �
     assert.equal(store.get('SELECT COUNT(*) n FROM incident').n, 1);
     assert.equal(store.get('SELECT COUNT(*) n FROM incident_event').n, 2);
   }
+});
+
+test('роль из белого списка исключает автокарантин даже без настроек доверия', async t => {
+  const { store, config } = setup('active');
+  t.after(() => store.close());
+  const serverId = '1575296477960474684';
+  const whitelistRole = '1577769846324592931';
+  store.saveSettings(serverId, config);
+  const roles = new Map([[whitelistRole, {}]]);
+  const server = new DiscordServer({
+    id: serverId, ownerId: owner, client: { user: { id: '105' } },
+    members: { fetch: async () => ({ joinedTimestamp: now - 50_000, roles: { cache: roles } }) },
+    roles: { cache: new Map() }, channels: { cache: new Map() },
+  }, store);
+  for (const id of [201, 202, 203]) {
+    const entry = audit(id);
+    acceptAudit(store, serverId, entry, await server.identity(entry, config), now);
+  }
+  assert.equal(store.getQuarantine(serverId, actor), undefined);
+  assert.equal(JSON.parse(store.get('SELECT data FROM incident').data).reaction, 'alert');
+
+  roles.delete(whitelistRole);
+  const next = audit(204);
+  acceptAudit(store, serverId, next, await server.identity(next, config), now);
+  assert.equal(store.getQuarantine(serverId, actor).phase, 'queued');
 });
 
 test('общий порог распределённых действий даёт тревогу, карантин только по личному порогу', t => {
