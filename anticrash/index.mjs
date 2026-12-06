@@ -6,6 +6,7 @@ import { commandData, handleCommand, handleReleaseInteraction } from './commands
 import { JoinRole, TagRole } from './join-role.mjs';
 import { VoiceRooms } from './voice-rooms.mjs';
 import { VoiceBanner } from './voice-banner.mjs';
+import { giveawayCommand, Giveaways } from './giveaways.mjs';
 import { acceptAudit, closeObservations, observe, revokeGrants } from './detect.mjs';
 import { auditStart, DiscordServer, normalizeAudit, observationFor } from './discord.mjs';
 import { dangerous, isId, isManager } from './policy.mjs';
@@ -26,6 +27,7 @@ export class AntiCrash {
     this.tagRole = new TagRole(store, guild, tagRole);
     this.rooms = new VoiceRooms(client, store, guild, roomLobby);
     this.banner = new VoiceBanner(guild, voiceBanner);
+    this.giveaways = new Giveaways(client, store, guild);
     this.servers = new Map();
     this.auditQueues = new Map();
     this.polling = new Set();
@@ -66,7 +68,8 @@ export class AntiCrash {
     });
     client.on(Events.GuildDelete, guild => {
       this.servers.delete(guild.id);
-      this.registered.delete(guild.id);
+      this.registered.delete(`${guild.id}:${commandData.name}`);
+      this.registered.delete(`${guild.id}:${giveawayCommand.name}`);
     });
     client.on(Events.Error, error => console.error(`Антикраш Gateway: ${describe(error)}`));
     client.on(Events.ShardError, error => console.error(`Антикраш Gateway: ${describe(error)}`));
@@ -104,6 +107,11 @@ export class AntiCrash {
         void this.rooms.interaction(interaction).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
         return;
       }
+      if (this.giveaways.handles(interaction)) {
+        void this.giveaways.interaction(interaction).catch(error =>
+          console.error(`Розыгрыши · ответ на действие · ${describe(error)}`));
+        return;
+      }
       if (!this.protection || !interaction.inGuild()) return;
       const guild = client.guilds.cache.get(interaction.guildId);
       if (!guild) return;
@@ -136,17 +144,18 @@ export class AntiCrash {
     this.tick();
   }
 
-  async register(guild) {
-    if (this.registered.has(guild.id) || this.registering.has(guild.id)) return;
-    this.registering.add(guild.id);
+  async register(guild, command) {
+    const key = `${guild.id}:${command.name}`;
+    if (this.registered.has(key) || this.registering.has(key)) return;
+    this.registering.add(key);
     try {
       const route = Routes.applicationGuildCommands(this.client.user.id, guild.id);
-      await this.client.rest.post(route, { body: commandData });
-      this.registered.add(guild.id);
+      await this.client.rest.post(route, { body: command });
+      this.registered.add(key);
     } catch (error) {
-      this.safe(guild.id, 'регистрация /anticrash', error, false);
+      this.safe(guild.id, `регистрация /${command.name}`, error, false);
     } finally {
-      this.registering.delete(guild.id);
+      this.registering.delete(key);
     }
   }
 
@@ -272,7 +281,11 @@ export class AntiCrash {
         void this.rooms.work(guild).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`))
           .finally(() => this.roomWork.delete(guild.id));
       }
-      if (this.protection) void this.register(guild);
+      if (this.protection) void this.register(guild, commandData);
+      if (this.giveaways.guild === guild.id) {
+        void this.register(guild, giveawayCommand);
+        void this.giveaways.work(guild.id).catch(error => console.error(`Розыгрыши · ${describe(error)}`));
+      }
       if (this.protection && !this.polling.has(guild.id) && settings.mode !== 'off') {
         this.polling.add(guild.id);
         void this.reconcile(server, settings).finally(() => this.polling.delete(guild.id));

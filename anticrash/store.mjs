@@ -60,6 +60,17 @@ const migrations = [`
     guild TEXT NOT NULL, owner TEXT NOT NULL, channel TEXT NOT NULL UNIQUE, expires INTEGER,
     state TEXT NOT NULL, PRIMARY KEY(guild,owner)
   );
+`, `
+  CREATE TABLE giveaway (
+    message TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, prize TEXT NOT NULL,
+    ends INTEGER NOT NULL, winner_limit INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'opening',
+    winners TEXT, entrant_count INTEGER, due INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX giveaway_work ON giveaway(guild,phase,due,ends);
+  CREATE TABLE giveaway_entry (
+    message TEXT NOT NULL REFERENCES giveaway(message), member TEXT NOT NULL,
+    PRIMARY KEY(message,member)
+  );
 `];
 
 const encode = JSON.stringify;

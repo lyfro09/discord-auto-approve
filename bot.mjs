@@ -121,13 +121,11 @@ async function main() {
   const roomLobby = isId(configuredLobby) ? configuredLobby : undefined;
   if (configuredLobby && !roomLobby) console.error('Голосовые комнаты: укажи числовой DISCORD_ROOM_LOBBY_ID.');
   const voiceBanner = process.env.DISCORD_VOICE_BANNER_ENABLED !== 'false';
-  if (protection || role || tagRole || roomLobby || voiceBanner) {
-    void import('./anticrash/index.mjs')
-      .then(module => module.startAntiCrash(token, stopAntiCrash.signal, {
-        protection, guild, role, tagRole, roomLobby, voiceBanner, publishLogs: process.env.DISCORD_LOG_MESSAGES === 'true',
-      }))
-      .catch(error => console.error(`Антикраш не запустился: ${error.message}`));
-  }
+  void import('./anticrash/index.mjs')
+    .then(module => module.startAntiCrash(token, stopAntiCrash.signal, {
+      protection, guild, role, tagRole, roomLobby, voiceBanner, publishLogs: process.env.DISCORD_LOG_MESSAGES === 'true',
+    }))
+    .catch(error => console.error(`Подключение Discord Gateway не запустилось: ${error.message}`));
 
   console.log(`Бот запущен для сервера ${guild}. Интервал проверки: ${interval} мс.`);
   let retryDelay = interval;
