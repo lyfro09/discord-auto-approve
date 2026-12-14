@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { GuildFeature, PermissionsBitField } from 'discord.js';
 import sharp from 'sharp';
 import { renderVoiceBanner, VoiceBanner, voiceOccupancy } from '../anticrash/voice-banner.mjs';
@@ -13,19 +12,30 @@ test('статический баннер 16:9 поддерживает ноль
   assert.notDeepEqual(empty, active);
 });
 
-test('счётчик виден на первом и последнем кадрах GIF с сохранёнными задержками', async () => {
-  const asset = fileURLToPath(new URL('../anticrash/voice-banner.gif', import.meta.url));
-  const source = await sharp(asset, { animated: true }).metadata();
+test('GIF увеличивает логотип и возвращается к счётчику', async () => {
   const image = await renderVoiceBanner(23);
   const { width, pageHeight, format, pages, loop, delay } = await sharp(image, { animated: true }).metadata();
   assert.deepEqual({ width, pageHeight, format }, { width: 960, pageHeight: 540, format: 'gif' });
   assert.ok(pages > 1);
-  assert.deepEqual({ pages, loop, delay }, { pages: source.pages, loop: source.loop, delay: source.delay });
-  for (const page of [0, pages - 1]) {
-    const digits = await sharp(image, { page }).extract({ left: 80, top: 320, width: 140, height: 85 })
-      .removeAlpha().raw().toBuffer();
-    assert.ok(digits.some(value => value > 230), `Счётчик отсутствует на кадре ${page}`);
+  assert.equal(loop, 0);
+  assert.ok(delay.at(-1) >= 2000);
+  assert.ok(delay.reduce((total, ms) => total + ms, 0) <= 5000);
+
+  const first = 0;
+  const middle = Math.floor(pages / 2);
+  const last = pages - 1;
+  const logoBox = { left: 255, top: 200, width: 85, height: 130 };
+  const countBox = { left: 365, top: 330, width: 230, height: 65 };
+  async function litPixels(page, box) {
+    const pixels = await sharp(image, { page }).extract(box).removeAlpha().raw().toBuffer();
+    return pixels.filter((value, index) => index % 3 === 1 && value > 200).length;
   }
+  assert.equal(await litPixels(first, logoBox), 0);
+  assert.ok(await litPixels(middle, logoBox) > 100);
+  assert.equal(await litPixels(last, logoBox), 0);
+  assert.ok(await litPixels(first, countBox) > 100);
+  assert.equal(await litPixels(middle, countBox), 0);
+  assert.ok(await litPixels(last, countBox) > 100);
 });
 
 test('баннер считает людей в голосе и обновляется при изменении с минутной паузой', async () => {
