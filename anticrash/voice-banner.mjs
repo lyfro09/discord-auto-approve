@@ -1,37 +1,27 @@
 import { fileURLToPath } from 'node:url';
 import { GuildFeature, PermissionFlagsBits } from 'discord.js';
 
-const portrait = fileURLToPath(new URL('./voice-banner.jpeg', import.meta.url));
+const background = fileURLToPath(new URL('./voice-banner.gif', import.meta.url));
 const interval = 60_000;
-let background;
 
-export async function renderVoiceBanner(count) {
+export async function renderVoiceBanner(count, animated = true) {
   if (!Number.isSafeInteger(count) || count < 0) throw new RangeError('Число участников должно быть целым и неотрицательным.');
   const { default: sharp } = await import('sharp');
-  background ??= sharp(portrait).resize(540, 540).png().toBuffer().catch(error => {
-    background = undefined;
-    throw error;
-  });
-  const width = 960;
-  const height = 540;
   const digits = String(count);
   const size = Math.min(128, Math.floor(480 / digits.length));
-  const overlay = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
-    <defs>
-      <linearGradient id="fade">
-        <stop offset="0" stop-color="#000"/>
-        <stop offset="1" stop-color="#000" stop-opacity="0"/>
-      </linearGradient>
-    </defs>
-    <rect x="420" y="0" width="115" height="540" fill="url(#fade)"/>
+  // Discord crops the banner vertically and places the server name over its top edge.
+  const overlay = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540">
     <g font-family="DejaVu Sans, sans-serif" font-weight="700">
-      <circle cx="92" cy="170" r="7" fill="#6ee7a1"/>
-      <text x="115" y="183" fill="#dedede" font-size="37" letter-spacing="3">В ГОЛОСЕ</text>
-      <text x="80" y="328" fill="#fff" font-size="${size}">${digits}</text>
+      <circle cx="89" cy="238" r="7" fill="#80ff53"/>
+      <text x="109" y="250" fill="#e1eddc" font-size="33" letter-spacing="3">В ГОЛОСЕ</text>
+      <text x="78" y="402" fill="#fff" font-size="${size}">${digits}</text>
     </g>
   </svg>`);
-  return sharp({ create: { width, height, channels: 3, background: '#000' } })
-    .composite([{ input: await background, left: 420, top: 0 }, { input: overlay }]).png().toBuffer();
+  const image = sharp(background, { animated })
+    .composite([{ input: overlay, tile: animated, gravity: 'northwest' }]);
+  return animated
+    ? image.gif({ keepDuplicateFrames: true, effort: 3 }).toBuffer()
+    : image.png().toBuffer();
 }
 
 export function voiceOccupancy(guild) {
@@ -58,15 +48,17 @@ export class VoiceBanner {
       || !guild.features.includes(GuildFeature.Banner)) return;
     if (!guild.members.me?.permissions.has(PermissionFlagsBits.ManageGuild)) return;
     const count = voiceOccupancy(guild);
-    if (count === this.lastCount && guild.banner === this.lastBanner) return;
+    const animated = guild.features.includes(GuildFeature.AnimatedBanner);
+    if (count === this.lastCount && guild.banner === this.lastBanner && animated === this.lastAnimated) return;
 
     this.updating = true;
     this.nextUpdate = now + interval;
     try {
-      const image = await this.render(count);
+      const image = await this.render(count, animated);
       const updated = await guild.setBanner(image, 'Счётчик участников в голосовых каналах');
       this.lastCount = count;
       this.lastBanner = updated.banner;
+      this.lastAnimated = animated;
     } finally {
       // Start the cooldown from completion when Discord has delayed the request.
       this.nextUpdate = this.clock() + interval;
