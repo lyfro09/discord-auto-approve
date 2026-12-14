@@ -9,6 +9,7 @@ import { VoiceBanner } from './voice-banner.mjs';
 import { giveawayCommand, Giveaways } from './giveaways.mjs';
 import { acceptAudit, closeObservations, observe, revokeGrants } from './detect.mjs';
 import { auditStart, DiscordServer, normalizeAudit, observationFor } from './discord.mjs';
+import { ApplicationPanel } from './panel.mjs';
 import { dangerous, isId, isManager } from './policy.mjs';
 import { applyQuarantine, releaseQuarantine } from './quarantine.mjs';
 import { quarantineNotice, releasePrefix } from './quarantine-notices.mjs';
@@ -18,15 +19,16 @@ import { field, readableText, userRef } from './presentation.mjs';
 const describe = error => String(error.message ?? error).slice(0, 230);
 
 export class AntiCrash {
-  constructor(client, store, { protection = true, guild, role, tagRole, roomLobby, voiceBanner, publishLogs = false } = {}) {
+  constructor(client, store, { protection = true, guild, settings = new Map(), defaults } = {}) {
     this.client = client;
     this.store = store;
     this.protection = protection;
-    this.publishLogs = publishLogs;
-    this.joinRole = new JoinRole(store, guild, role);
-    this.tagRole = new TagRole(store, guild, tagRole);
-    this.rooms = new VoiceRooms(client, store, guild, roomLobby);
-    this.banner = new VoiceBanner(guild, voiceBanner);
+    this.settings = settings;
+    this.panel = new ApplicationPanel(store, defaults ?? {
+      approve: false, interval: 2000, join_role: '', tag_role: '',
+      voice_lobby: '', voice_banner: false, publish_logs: false,
+    }, guild, settings);
+    this.featuresByGuild = new Map();
     this.giveaways = new Giveaways(client, store, guild);
     this.servers = new Map();
     this.auditQueues = new Map();
@@ -39,9 +41,35 @@ export class AntiCrash {
     this.shardSession = new Map();
   }
 
+  configuration(guild) {
+    return { ...this.panel.defaults(guild), ...this.settings.get(guild)?.overrides };
+  }
+
+  features(guild) {
+    const revision = this.settings.get(guild)?.revision ?? 0;
+    const previous = this.featuresByGuild.get(guild);
+    if (previous?.revision === revision) return previous;
+    const config = this.configuration(guild);
+    const features = {
+      revision,
+      joinRole: previous?.joinRole.role === config.join_role ? previous.joinRole
+        : new JoinRole(this.store, guild, config.join_role),
+      tagRole: previous?.tagRole.role === config.tag_role ? previous.tagRole
+        : new TagRole(this.store, guild, config.tag_role),
+      rooms: previous?.rooms.lobby === config.voice_lobby ? previous.rooms
+        : new VoiceRooms(this.client, this.store, guild, config.voice_lobby),
+      banner: (previous && Boolean(previous.banner.guildId) === config.voice_banner) ? previous.banner
+        : new VoiceBanner(guild, config.voice_banner),
+    };
+    this.featuresByGuild.set(guild, features);
+    return features;
+  }
+
   server(guild) {
-    if (!this.servers.has(guild.id)) this.servers.set(guild.id, new DiscordServer(guild, this.store, this.publishLogs));
-    return this.servers.get(guild.id);
+    if (!this.servers.has(guild.id)) this.servers.set(guild.id, new DiscordServer(guild, this.store));
+    const server = this.servers.get(guild.id);
+    server.publishLogs = this.configuration(guild.id).publish_logs;
+    return server;
   }
 
   safe(guild, context, error, log = true) {
@@ -58,6 +86,7 @@ export class AntiCrash {
     const { client } = this;
     client.on(Events.ClientReady, () => {
       for (const guild of client.guilds.cache.values()) this.online(guild);
+      void this.panel.sync(client);
     });
     client.on(Events.ShardReady, shard => this.shardSession.set(shard, randomUUID()));
     client.on(Events.GuildAvailable, guild => {
@@ -68,6 +97,7 @@ export class AntiCrash {
     });
     client.on(Events.GuildDelete, guild => {
       this.servers.delete(guild.id);
+      this.featuresByGuild.delete(guild.id);
       this.registered.delete(`${guild.id}:${commandData.name}`);
       this.registered.delete(`${guild.id}:${giveawayCommand.name}`);
     });
@@ -79,32 +109,31 @@ export class AntiCrash {
       const server = client.guilds.cache.get(guild);
       if (!server) return;
       try {
-        this.tagRole.observe(packet);
+        this.features(guild).tagRole.observe(packet);
         if (this.protection) this.gateway(this.server(server), packet, shard);
       } catch (error) {
         this.safe(guild, 'обработка Gateway', error);
       }
     });
-    if (this.joinRole.enabled) client.on(Events.GuildMemberAdd, member => this.joinRole.enqueue(member));
-    if (this.joinRole.enabled || this.tagRole.enabled) {
-      client.on(Events.GuildMemberUpdate, (oldMember, member) => {
-        if (oldMember.pending && !member.pending) {
-          this.joinRole.screeningFinished(member);
-          this.tagRole.screeningFinished(member);
-        }
-      });
-    }
-    if (this.rooms.enabled) {
-      client.on(Events.VoiceStateUpdate, (before, after) => {
-        void this.rooms.voiceChanged(before, after).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
-      });
-      client.on(Events.ChannelDelete, channel => {
-        if (channel.guild?.id === this.rooms.guild) this.rooms.forget(channel.id);
-      });
-    }
+    client.on(Events.GuildMemberAdd, member => this.features(member.guild.id).joinRole.enqueue(member));
+    client.on(Events.GuildMemberUpdate, (oldMember, member) => {
+      if (oldMember.pending && !member.pending) {
+        const { joinRole, tagRole } = this.features(member.guild.id);
+        joinRole.screeningFinished(member);
+        tagRole.screeningFinished(member);
+      }
+    });
+    client.on(Events.VoiceStateUpdate, (before, after) => {
+      void this.features(after.guild.id).rooms.voiceChanged(before, after)
+        .catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
+    });
+    client.on(Events.ChannelDelete, channel => {
+      if (channel.guild) this.features(channel.guild.id).rooms.forget(channel.id);
+    });
     client.on(Events.InteractionCreate, interaction => {
-      if (this.rooms.enabled && interaction.customId?.startsWith('voice-room:')) {
-        void this.rooms.interaction(interaction).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
+      if (interaction.guildId && interaction.customId?.startsWith('voice-room:')) {
+        void this.features(interaction.guildId).rooms.interaction(interaction)
+          .catch(error => console.error(`Голосовые комнаты: ${describe(error)}`));
         return;
       }
       if (this.giveaways.handles(interaction)) {
@@ -124,7 +153,7 @@ export class AntiCrash {
       }
     });
     this.timer = setInterval(() => {
-      try { this.tick(); }
+      try { this.tick(); void this.panel.sync(client); }
       catch (error) { console.error(`Антикраш: ${describe(error)}`); }
     }, 5000);
     this.timer.unref();
@@ -275,10 +304,11 @@ export class AntiCrash {
       if (!guild.available || !this.client.isReady()) continue;
       const server = this.server(guild);
       const settings = this.store.settings(guild.id);
-      void this.banner.update(guild).catch(error => console.error(`Баннер сервера: ${describe(error)}`));
-      if (this.rooms.enabled && guild.id === this.rooms.guild && !this.roomWork.has(guild.id)) {
+      const { banner, rooms } = this.features(guild.id);
+      void banner.update(guild).catch(error => console.error(`Баннер сервера: ${describe(error)}`));
+      if (rooms.enabled && !this.roomWork.has(guild.id)) {
         this.roomWork.add(guild.id);
-        void this.rooms.work(guild).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`))
+        void rooms.work(guild).catch(error => console.error(`Голосовые комнаты: ${describe(error)}`))
           .finally(() => this.roomWork.delete(guild.id));
       }
       if (this.protection) void this.register(guild, commandData);
@@ -335,9 +365,10 @@ export class AntiCrash {
 
   async work(server, settings) {
     const guild = server.guild.id;
+    const { joinRole, tagRole } = this.features(guild);
     if (!this.protection) {
-      await this.joinRole.work(server, settings);
-      await this.tagRole.work(server, settings);
+      await joinRole.work(server, settings);
+      await tagRole.work(server, settings);
       return;
     }
     const rows = this.store.all(`SELECT * FROM quarantine WHERE guild=? AND due<=?
@@ -369,14 +400,14 @@ export class AntiCrash {
       }
     }
     const current = this.store.settings(guild);
-    await this.joinRole.work(server, current);
-    await this.tagRole.work(server, current);
+    await joinRole.work(server, current);
+    await tagRole.work(server, current);
     await this.deliver(server, current);
   }
 
   async deliver(server, settings) {
     const guild = server.guild.id;
-    if (!this.publishLogs) {
+    if (!this.configuration(guild).publish_logs) {
       this.store.run(`UPDATE log SET status='local',error=NULL WHERE guild=? AND status='queued'
         AND json_extract(presentation,'$.quarantineId') IS NULL`, guild);
     }

@@ -67,7 +67,7 @@ async function listPage(request, path, before) {
   throw new Error('Discord вернул неожиданный формат списка заявок.');
 }
 
-async function approvePending(request, path) {
+async function approvePending(request, path, enabled = () => true) {
   let before;
 
   do {
@@ -77,6 +77,7 @@ async function approvePending(request, path) {
     }
 
     for (const entry of entries) {
+      if (!enabled()) return;
       if (entry.application_status !== 'SUBMITTED') continue;
 
       try {
@@ -121,24 +122,46 @@ async function main() {
   const roomLobby = isId(configuredLobby) ? configuredLobby : undefined;
   if (configuredLobby && !roomLobby) console.error('Голосовые комнаты: укажи числовой DISCORD_ROOM_LOBBY_ID.');
   const voiceBanner = process.env.DISCORD_VOICE_BANNER_ENABLED !== 'false';
+  const settings = new Map();
+  const defaults = {
+    approve: true, interval, join_role: role ?? '', tag_role: tagRole ?? '',
+    voice_lobby: roomLobby ?? '', voice_banner: voiceBanner,
+    publish_logs: process.env.DISCORD_LOG_MESSAGES === 'true',
+  };
+  let guard;
   void import('./anticrash/index.mjs')
-    .then(module => module.startAntiCrash(token, stopAntiCrash.signal, {
-      protection, guild, role, tagRole, roomLobby, voiceBanner, publishLogs: process.env.DISCORD_LOG_MESSAGES === 'true',
-    }))
+    .then(module => module.startAntiCrash(token, stopAntiCrash.signal, { protection, guild, settings, defaults }))
+    .then(instance => { guard = instance; })
     .catch(error => console.error(`Подключение Discord Gateway не запустилось: ${error.message}`));
 
   console.log(`Бот запущен для сервера ${guild}. Интервал проверки: ${interval} мс.`);
-  let retryDelay = interval;
+  const queues = new Map();
+  const connectedPanel = Boolean(process.env.SVOI_PANEL_URL && process.env.PANEL_AGENT_KEY);
   while (true) {
-    try {
-      await approvePending(request, path);
-      retryDelay = interval;
-    } catch (error) {
-      if (error.status === 401) throw error;
-      retryDelay = Math.min(retryDelay * 2, 60_000);
-      console.error(`${error.message} Следующая попытка через ${retryDelay / 1000} сек.`);
+    const guilds = guard ? [...guard.client.guilds.cache.keys()] : connectedPanel ? [] : [guild];
+    for (const id of guilds) {
+      const config = guard?.configuration(id) ?? { approve: id === guild, interval };
+      if (!config.approve) {
+        queues.delete(id);
+        continue;
+      }
+      const previous = queues.get(id);
+      const queue = previous?.interval === config.interval ? previous
+        : { next: 0, failures: 0, interval: config.interval };
+      if (queue.next > Date.now()) continue;
+      try {
+        await approvePending(request, `/guilds/${id}/requests`,
+          () => guard?.configuration(id).approve ?? true);
+        queue.failures = 0;
+      } catch (error) {
+        if (error.status === 401) throw error;
+        queue.failures = Math.min(queue.failures + 1, 6);
+        console.error(`Сервер ${id}: ${error.message}`);
+      }
+      queue.next = Date.now() + Math.min(config.interval * 2 ** queue.failures, 60_000);
+      queues.set(id, queue);
     }
-    await sleep(retryDelay);
+    await sleep(Math.min(interval, 1000));
   }
 }
 
